@@ -33,10 +33,25 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
 
-      - name: Export 10-year S&P 500 static snapshot
+      - name: Restore cached SQLite price database
+        uses: actions/cache/restore@v4
+        with:
+          path: data/stock_cache.db
+          key: stock-cache-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            stock-cache-${{ runner.os }}-
+
+      - name: Export 10-year S&P 500 static snapshot (incremental when cached)
         # If Yahoo Finance rate-limits or fails validation, this job exits non-zero
         # and GitHub Pages keeps serving the last good deployed artifact.
-        run: python scripts/export_static.py --years 10 --fetch --out site/data
+        run: python scripts/export_static.py --years 10 --fetch --incremental --out site/data
+
+      - name: Save updated SQLite price database to cache
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: data/stock_cache.db
+          key: stock-cache-${{ runner.os }}-${{ github.run_id }}
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5

@@ -45,7 +45,25 @@ def _validate_snapshot(num_tickers: int, num_dates: int, arr: np.ndarray) -> Non
         )
 
 
-def export_snapshot(out_dir: Path, years: int = 10, fetch: bool = False) -> dict:
+def _get_cached_max_date(start_str: str) -> str | None:
+    conn = cache.get_connection()
+    row = conn.execute(
+        """
+        SELECT MAX(end_date) AS max_d FROM baseline_ranges
+        WHERE start_date <= ? AND is_complete = 1
+        """,
+        (start_str,),
+    ).fetchone()
+    return row["max_d"] if row and row["max_d"] else None
+
+
+def export_snapshot(
+    out_dir: Path,
+    years: int = 10,
+    fetch: bool = False,
+    incremental: bool = False,
+    delta_days: int = 14,
+) -> dict:
     cache.init_db()
 
     end_d = date.today()
@@ -54,14 +72,42 @@ def export_snapshot(out_dir: Path, years: int = 10, fetch: bool = False) -> dict
     end_str = end_d.strftime("%Y-%m-%d")
 
     if fetch:
-        print(f"[export] Refreshing S&P 500 constituents...")
+        print("[export] Refreshing S&P 500 constituents...")
         constituents = refresh_sp500_constituents(force=True)
-        print(f"[export] Ensuring {start_str}..{end_str} is cached ({len(constituents)} constituents + {BENCHMARK_SYMBOL})...")
+        all_symbols = sorted({c["symbol"] for c in constituents} | {BENCHMARK_SYMBOL})
 
         def _log_progress(msg: str, frac: float, _extra) -> None:
             print(f"  [{int(frac * 100):3d}%] {msg}")
 
-        ensure_baseline_range_cached(start_str, end_str, progress_cb=_log_progress)
+        cached_max = _get_cached_max_date(start_str) if incremental else None
+        if cached_max:
+            delta_start_d = max(start_d, date.fromisoformat(cached_max) - timedelta(days=delta_days))
+            delta_start_str = delta_start_d.strftime("%Y-%m-%d")
+            print(
+                f"[export] Incremental refresh: cached through {cached_max}. "
+                f"Fetching delta {delta_start_str}..{end_str} ({len(all_symbols)} symbols)..."
+            )
+            ensure_baseline_range_cached(delta_start_str, end_str, progress_cb=_log_progress)
+
+            # Backfill full 10-year history only for any newly added S&P 500 tickers
+            new_missing = cache.get_missing_symbols_for_range(all_symbols, start_str, cached_max)
+            if new_missing:
+                print(f"[export] Backfilling {len(new_missing)} newly added symbols for {start_str}..{end_str}...")
+                from app.data_fetcher import _fetch_range_resumable
+                _fetch_range_resumable(
+                    all_symbols=new_missing,
+                    start_str=start_str,
+                    end_str=end_str,
+                    progress_cb=_log_progress,
+                    label=f"new tickers {start_str} to {end_str}",
+                )
+
+            # Update baseline_ranges watermark so the next run picks up from today
+            if not cache.get_missing_symbols_for_range(all_symbols, start_str, end_str):
+                cache.save_baseline_range(start_str, end_str, len(all_symbols), is_complete=True)
+        else:
+            print(f"[export] Full refresh: ensuring {start_str}..{end_str} is cached ({len(constituents)} constituents + {BENCHMARK_SYMBOL})...")
+            ensure_baseline_range_cached(start_str, end_str, progress_cb=_log_progress)
     else:
         constituents = cache.get_constituents()
         if not constituents:
@@ -155,8 +201,25 @@ def main() -> None:
     parser.add_argument("--years", type=int, default=10, help="Number of trailing years to include (default: 10).")
     parser.add_argument("--out", type=Path, default=REPO_ROOT / "site" / "data", help="Output directory (default: site/data).")
     parser.add_argument("--fetch", action="store_true", help="Refresh constituents & prices via yfinance before exporting.")
+    parser.add_argument(
+        "--incremental",
+        action="store_true",
+        help="When --fetch is set and a cached SQLite baseline exists, only download the recent delta + any new tickers.",
+    )
+    parser.add_argument(
+        "--delta-days",
+        type=int,
+        default=14,
+        help="Overlap window in calendar days for incremental refreshes (default: 14).",
+    )
     args = parser.parse_args()
-    export_snapshot(args.out, years=args.years, fetch=args.fetch)
+    export_snapshot(
+        args.out,
+        years=args.years,
+        fetch=args.fetch,
+        incremental=args.incremental,
+        delta_days=args.delta_days,
+    )
 
 
 if __name__ == "__main__":

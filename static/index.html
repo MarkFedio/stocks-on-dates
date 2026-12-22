@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>S&amp;P 500 Date Analyzer</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark">SP</div>
+        <div>
+          <h1>S&amp;P 500 Date Analyzer</h1>
+          <p class="subtitle">Aggregate performance across custom dates &bull; Local SQLite cache</p>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" aria-label="Primary navigation">
+        <button class="nav-tab active" data-tab="analyzer">Analyzer</button>
+        <button class="nav-tab" data-tab="history">History</button>
+        <button class="nav-tab" data-tab="cache">Cache</button>
+      </nav>
+
+      <div class="cache-pill" id="headerCachePill" title="Local SQLite cache status">
+        <span class="dot"></span>
+        <span id="headerCacheText">Loading cache…</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- ANALYZER VIEW -->
+    <section id="view-analyzer" class="view active">
+      <div class="card controls-card">
+        <div class="controls-grid">
+          <!-- Dates Picker Column -->
+          <div class="dates-panel">
+            <div class="label-row">
+              <label for="dateInput">Dates to Analyze</label>
+              <div class="date-mode-actions">
+                <button type="button" class="btn-link" id="togglePasteBtn">Paste multiple</button>
+                <span class="sep">&middot;</span>
+                <button type="button" class="btn-link danger" id="clearDatesBtn">Clear</button>
+              </div>
+            </div>
+
+            <div class="date-input-row">
+              <input type="date" id="dateInput" />
+              <button type="button" class="btn btn-secondary" id="addDateBtn">+ Add Date</button>
+            </div>
+
+            <div id="pasteArea" class="paste-area hidden">
+              <textarea
+                id="pasteInput"
+                rows="3"
+                placeholder="Paste dates separated by commas, spaces, or newlines (e.g. 2025-04-09, 2025-05-12, 2024-11-06)"
+              ></textarea>
+              <div class="paste-actions">
+                <button type="button" class="btn btn-primary btn-sm" id="replacePasteBtn">Replace Dates</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="applyPasteBtn">Add to List</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="cancelPasteBtn">Cancel</button>
+              </div>
+            </div>
+
+            <div class="chips" id="dateChips">
+              <!-- Date chips injected here -->
+            </div>
+
+            <div class="presets-row">
+              <span class="presets-label">Presets:</span>
+              <button type="button" class="preset-btn" data-preset="recent5">Last 5 weekdays</button>
+              <button type="button" class="preset-btn" data-preset="fed2024">2024 Fed cuts</button>
+              <button type="button" class="preset-btn" data-preset="tariffs2025">2025 Apr swing</button>
+            </div>
+          </div>
+
+          <!-- Filters Column -->
+          <div class="filters-panel">
+            <div class="field-row">
+              <div class="field">
+                <label for="periodSelect">Time Range Around Each Date</label>
+                <select id="periodSelect">
+                  <option value="day" selected>Day (Single session)</option>
+                  <option value="week">Week (7 calendar days)</option>
+                  <option value="month">Month (30 calendar days)</option>
+                  <option value="quarter">Quarter (90 calendar days)</option>
+                </select>
+              </div>
+              <div class="field" id="anchorField">
+                <label for="anchorSelect">Date Position</label>
+                <select id="anchorSelect" disabled>
+                  <option value="end" selected>Date is end of period</option>
+                  <option value="start">Date is start of period</option>
+                  <option value="middle">Date is middle of period</option>
+                </select>
+              </div>
+            </div>
+            <p class="field-hint" id="periodHint" style="margin-top:-6px;margin-bottom:12px;">
+              Evaluates the single trading day return for each selected date.
+            </p>
+
+            <div class="field-row">
+              <div class="field">
+                <label for="topNInput">Top N Stocks</label>
+                <input type="number" id="topNInput" min="1" max="500" value="15" />
+              </div>
+              <div class="field">
+                <label for="directionSelect">Ranking</label>
+                <select id="directionSelect">
+                  <option value="best">Best performers</option>
+                  <option value="worst">Worst performers</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="metricSelect">Performance Metric</label>
+              <select id="metricSelect">
+                <option value="total_return">Total Return (Compounded)</option>
+              </select>
+              <p class="field-hint" id="metricHint">
+                Compounded close-to-close adjusted return across all selected dates.
+              </p>
+            </div>
+
+            <div id="consistencyControls" class="paste-area hidden" style="margin-bottom:12px;">
+              <div class="field-row">
+                <div class="field" style="margin-bottom:0;">
+                  <label for="minWinRateSelect">Min Win Rate (k / N)</label>
+                  <select id="minWinRateSelect">
+                    <option value="1.0" selected>100% (All dates)</option>
+                    <option value="0.9">≥ 90%</option>
+                    <option value="0.8">≥ 80%</option>
+                    <option value="0.75">≥ 75%</option>
+                    <option value="0.7">≥ 70%</option>
+                    <option value="0.6">≥ 60%</option>
+                    <option value="0.5">≥ 50%</option>
+                  </select>
+                </div>
+                <div class="field" style="margin-bottom:0;">
+                  <label for="upModeSelect">Definition of "Up"</label>
+                  <select id="upModeSelect">
+                    <option value="absolute" selected>Absolute (return &gt; 0%)</option>
+                    <option value="beat_spy">Beat SPY (return &gt; SPY)</option>
+                  </select>
+                </div>
+              </div>
+              <p class="field-hint" style="margin-top:6px;">
+                Compares each stock against its non-event baseline across the full date span (padded to ≥ 1 year if shorter). Ranks by lowest binomial p-value.
+              </p>
+            </div>
+
+            <div class="field">
+              <label for="sectorSelect">Sector Filter</label>
+              <select id="sectorSelect">
+                <option value="All">All S&amp;P 500 Sectors</option>
+              </select>
+            </div>
+
+            <button type="button" class="btn btn-primary btn-block" id="runAnalyzeBtn">
+              Analyze Top Performers
+            </button>
+          </div>
+        </div>
+
+        <!-- Progress / Status -->
+        <div id="progressBox" class="progress-box hidden">
+          <div class="progress-header">
+            <span id="progressMessage">Preparing request…</span>
+            <span id="progressPct" class="mono">0%</span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" id="progressFill" style="width: 0%"></div>
+          </div>
+        </div>
+
+        <div id="errorBox" class="alert alert-error hidden"></div>
+      </div>
+
+      <!-- Results Area -->
+      <div id="resultsSection" class="hidden">
+        <div id="dateNotice" class="alert alert-info hidden"></div>
+        <div id="consistencyBanner" class="alert alert-info hidden" style="background:rgba(79,140,255,0.12);border-color:rgba(79,140,255,0.35);color:#bfdbfe;"></div>
+
+        <!-- Summary KPIs -->
+        <div class="kpi-grid">
+          <div class="card kpi-card">
+            <span class="kpi-label">Dates Evaluated</span>
+            <span class="kpi-value mono" id="kpiDates">—</span>
+            <span class="kpi-sub" id="kpiCacheStatus"></span>
+          </div>
+          <div class="card kpi-card">
+            <span class="kpi-label">SPY Benchmark</span>
+            <span class="kpi-value mono" id="kpiBenchmark">—</span>
+            <span class="kpi-sub">Total return on same dates</span>
+          </div>
+          <div class="card kpi-card">
+            <span class="kpi-label">S&amp;P 500 Avg</span>
+            <span class="kpi-value mono" id="kpiAvg">—</span>
+            <span class="kpi-sub" id="kpiUniverse">—</span>
+          </div>
+          <div class="card kpi-card">
+            <span class="kpi-label">Positive Stocks</span>
+            <span class="kpi-value mono" id="kpiPositive">—</span>
+            <span class="kpi-sub" id="kpiPositivePct">—</span>
+          </div>
+        </div>
+
+        <!-- Bar Chart Card -->
+        <div class="card chart-card">
+          <div class="card-header">
+            <div>
+              <h2 id="chartTitle">Top Performers — Total Return</h2>
+              <p class="card-sub">Click any bar or table row for the day-by-day breakdown.</p>
+            </div>
+            <div class="legend">
+              <span class="legend-item"><span class="swatch pos"></span>Positive</span>
+              <span class="legend-item"><span class="swatch neg"></span>Negative</span>
+              <span class="legend-item"><span class="swatch spy"></span>SPY Benchmark</span>
+            </div>
+          </div>
+          <div id="barChart" class="bar-chart"></div>
+        </div>
+
+        <!-- Table Card -->
+        <div class="card table-card">
+          <div class="card-header table-header">
+            <div>
+              <h2>Aggregate Rankings</h2>
+              <p class="card-sub" id="tableMeta">—</p>
+            </div>
+            <div class="table-actions">
+              <input
+                type="search"
+                id="searchInput"
+                class="search-input"
+                placeholder="Filter ticker, name, or sector…"
+              />
+              <button type="button" class="btn btn-secondary btn-sm" id="exportCsvBtn">Export CSV</button>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table id="resultsTable">
+              <thead id="resultsHead">
+                <tr>
+                  <th data-sort="rank" class="num">#</th>
+                  <th data-sort="symbol">Stock</th>
+                  <th data-sort="sector">Sector</th>
+                  <th data-sort="total_return" class="num sorted-desc">Total Return</th>
+                  <th data-sort="avg_return" class="num" id="thAvg">Avg / Day</th>
+                  <th data-sort="win_rate" class="num">Win Rate</th>
+                  <th data-sort="vs_benchmark" class="num">vs SPY</th>
+                  <th data-sort="best_day" class="num" id="thBest">Best Day</th>
+                  <th data-sort="worst_day" class="num" id="thWorst">Worst Day</th>
+                </tr>
+              </thead>
+              <tbody id="resultsBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Empty State -->
+      <div id="emptyState" class="card empty-state">
+        <div class="empty-icon">📈</div>
+        <h2>Pick your dates and run an aggregate scan</h2>
+        <p>
+          Enter any list of dates above. On the first run for a date, Yahoo Finance data for all S&amp;P 500
+          stocks is downloaded in batches and saved to a local SQLite database so future queries are instant.
+        </p>
+      </div>
+    </section>
+
+    <!-- HISTORY VIEW -->
+    <section id="view-history" class="view">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Recent Queries</h2>
+            <p class="card-sub">Click any past scan to reload its dates and run it again.</p>
+          </div>
+        </div>
+        <div id="historyList" class="history-list">
+          <p class="muted">No queries yet.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- CACHE VIEW -->
+    <section id="view-cache" class="view">
+      <div class="kpi-grid">
+        <div class="card kpi-card">
+          <span class="kpi-label">S&amp;P 500 Constituents</span>
+          <span class="kpi-value mono" id="cacheConstituents">—</span>
+          <span class="kpi-sub" id="cacheConstituentsUpdated">—</span>
+        </div>
+        <div class="card kpi-card">
+          <span class="kpi-label">Cached Dates</span>
+          <span class="kpi-value mono" id="cacheDatesCount">—</span>
+          <span class="kpi-sub">Instant local lookups</span>
+        </div>
+        <div class="card kpi-card">
+          <span class="kpi-label">Price Rows Stored</span>
+          <span class="kpi-value mono" id="cachePriceRows">—</span>
+          <span class="kpi-sub" id="cacheDistinctSymbols">—</span>
+        </div>
+        <div class="card kpi-card">
+          <span class="kpi-label">SQLite DB Size</span>
+          <span class="kpi-value mono" id="cacheDbSize">—</span>
+          <span class="kpi-sub">Stored locally in data/</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Cached Dates</h2>
+            <p class="card-sub">Manage locally cached Yahoo Finance daily prices.</p>
+          </div>
+          <div class="table-actions">
+            <button type="button" class="btn btn-secondary btn-sm" id="refreshConstituentsBtn">
+              Refresh S&amp;P 500 List
+            </button>
+            <button type="button" class="btn btn-danger btn-sm" id="clearCacheBtn">
+              Clear Price Cache
+            </button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Requested Date</th>
+                <th>Trading Date Used</th>
+                <th>Prior Trading Day</th>
+                <th class="num">Symbols</th>
+                <th>Fetched At (UTC)</th>
+                <th class="num">Action</th>
+              </tr>
+            </thead>
+            <tbody id="cacheDatesBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Stock Detail Drawer -->
+  <div id="drawerBackdrop" class="drawer-backdrop hidden"></div>
+  <aside id="detailDrawer" class="drawer hidden" aria-label="Stock day-by-day breakdown">
+    <div class="drawer-header">
+      <div>
+        <h2 id="drawerTitle">—</h2>
+        <p id="drawerSub" class="card-sub">—</p>
+      </div>
+      <button type="button" class="btn-icon" id="closeDrawerBtn" aria-label="Close">&times;</button>
+    </div>
+    <div class="drawer-body">
+      <div class="drawer-stats" id="drawerStats"></div>
+      <h3 id="drawerBreakdownHeading">Day-by-Day Breakdown</h3>
+      <div class="table-wrap">
+        <table class="mini-table">
+          <thead>
+            <tr>
+              <th id="drawerDateCol">Date</th>
+              <th class="num">Prev Close</th>
+              <th class="num">Close</th>
+              <th class="num">Return</th>
+            </tr>
+          </thead>
+          <tbody id="drawerTableBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </aside>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

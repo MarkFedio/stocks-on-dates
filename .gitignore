@@ -1,0 +1,19 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Local SQLite cache
+data/*.db
+data/*.db-wal
+data/*.db-shm
+
+# Generated static snapshot binaries (published via GitHub Pages artifact, not committed to git history)
+site/data/prices.f32
+site/data/meta.json
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

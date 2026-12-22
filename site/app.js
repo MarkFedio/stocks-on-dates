@@ -1075,24 +1075,67 @@ function exportCsv() {
   URL.revokeObjectURL(url);
 }
 
+const PRICES_CACHE_NAME = "sp500-date-analyzer-prices-v1";
+
+async function fetchPricesBuffer(meta) {
+  const expectedBytes = meta.numTickers * meta.numDates * 4;
+  const versionKey = `./data/prices.f32?v=${encodeURIComponent(meta.updatedAt || `${meta.startDate}_${meta.endDate}`)}`;
+
+  // Try browser CacheStorage keyed by snapshot updatedAt so returning visits skip downloading ~3.8 MB
+  if ("caches" in window) {
+    try {
+      const priceCache = await caches.open(PRICES_CACHE_NAME);
+      const cached = await priceCache.match(versionKey);
+      if (cached) {
+        const cachedBuf = await cached.arrayBuffer();
+        if (cachedBuf.byteLength === expectedBytes) {
+          return { buf: cachedBuf, fromBrowserCache: true };
+        }
+        await priceCache.delete(versionKey);
+      }
+
+      $("loadingMessage").textContent = `Downloading price matrix (${meta.numTickers} tickers × ${meta.numDates} days)…`;
+      $("loadingFill").style.width = "55%";
+      const netRes = await fetch(`./data/prices.f32?v=${encodeURIComponent(meta.updatedAt || "")}`);
+      if (!netRes.ok) throw new Error(`Failed to load prices.f32 (${netRes.status})`);
+
+      const cloneForCache = netRes.clone();
+      const buf = await netRes.arrayBuffer();
+      if (buf.byteLength !== expectedBytes) {
+        throw new Error(`Unexpected prices.f32 size (${buf.byteLength} bytes, expected ${expectedBytes}).`);
+      }
+
+      // Evict older snapshot versions before storing the new one
+      const keys = await priceCache.keys();
+      await Promise.all(keys.map((req) => priceCache.delete(req)));
+      await priceCache.put(versionKey, cloneForCache);
+      return { buf, fromBrowserCache: false };
+    } catch (cacheErr) {
+      // Fall through to plain network fetch if CacheStorage is blocked/full
+      console.warn("CacheStorage unavailable, falling back to network fetch:", cacheErr);
+    }
+  }
+
+  $("loadingMessage").textContent = `Downloading price matrix (${meta.numTickers} tickers × ${meta.numDates} days)…`;
+  $("loadingFill").style.width = "55%";
+  const pricesRes = await fetch("./data/prices.f32");
+  if (!pricesRes.ok) throw new Error(`Failed to load prices.f32 (${pricesRes.status})`);
+  const buf = await pricesRes.arrayBuffer();
+  if (buf.byteLength !== expectedBytes) {
+    throw new Error(`Unexpected prices.f32 size (${buf.byteLength} bytes, expected ${expectedBytes}).`);
+  }
+  return { buf, fromBrowserCache: false };
+}
+
 async function loadSnapshot() {
   try {
-    $("loadingMessage").textContent = "Loading snapshot metadata…";
+    $("loadingMessage").textContent = "Checking snapshot metadata…";
     $("loadingFill").style.width = "20%";
-    const metaRes = await fetch("./data/meta.json");
+    const metaRes = await fetch("./data/meta.json", { cache: "no-store" });
     if (!metaRes.ok) throw new Error(`Failed to load meta.json (${metaRes.status})`);
     const meta = await metaRes.json();
 
-    $("loadingMessage").textContent = `Downloading price matrix (${meta.numTickers} tickers × ${meta.numDates} days)…`;
-    $("loadingFill").style.width = "55%";
-    const pricesRes = await fetch("./data/prices.f32");
-    if (!pricesRes.ok) throw new Error(`Failed to load prices.f32 (${pricesRes.status})`);
-    const buf = await pricesRes.arrayBuffer();
-
-    const expectedBytes = meta.numTickers * meta.numDates * 4;
-    if (buf.byteLength !== expectedBytes) {
-      throw new Error(`Unexpected prices.f32 size (${buf.byteLength} bytes, expected ${expectedBytes}).`);
-    }
+    const { buf, fromBrowserCache } = await fetchPricesBuffer(meta);
 
     state.meta = meta;
     state.prices = new Float32Array(buf);
@@ -1101,6 +1144,9 @@ async function loadSnapshot() {
     const updatedShort = (meta.updatedAt || "").slice(0, 10);
     $("headerDot").className = "dot";
     $("headerSnapshotText").textContent = `${meta.startDate} → ${meta.endDate} • Updated ${updatedShort}`;
+    $("headerSnapshotPill").title = fromBrowserCache
+      ? `Loaded instantaneously from browser cache (snapshot ${updatedShort})`
+      : `Downloaded fresh snapshot (${updatedShort}) and saved to browser cache`;
 
     $("aboutTickers").textContent = meta.numTickers.toLocaleString();
     $("aboutDates").textContent = meta.numDates.toLocaleString();

@@ -28,7 +28,13 @@ const METRICS = {
 
 const state = {
   meta: null,
-  prices: null, // Float32Array [numTickers * numDates], ticker-major
+  yearMap: new Map(),      // year -> YearMeta from meta.json
+  loadedYears: new Map(),  // year -> Float32Array [numTickers * yr.numDates]
+  allDates: [],            // full sorted list of trading dates across all available years
+  // Active contiguous view built from currently loaded years (rebuilt on demand when needed)
+  activeYears: [],
+  prices: null,            // Float32Array [numTickers * activeDates.length]
+  activeDates: [],
   dates: [],
   lastResult: null,
   sortKey: "total_return",
@@ -134,7 +140,7 @@ function binomialUpperTail(k, n, p) {
 }
 
 function getPrice(tickerIdx, dateIdx) {
-  const val = state.prices[tickerIdx * state.meta.numDates + dateIdx];
+  const val = state.prices[tickerIdx * state.activeDates.length + dateIdx];
   return Number.isFinite(val) ? val : null;
 }
 
@@ -152,7 +158,7 @@ function computeCalendarWindow(dateStr, period, anchor) {
 }
 
 function resolvePeriods(requestedDates, period, anchor) {
-  const allDates = state.meta.dates;
+  const allDates = state.activeDates;
   const out = [];
   const outOfRange = [];
 
@@ -288,7 +294,7 @@ function computeAnalysis({ dates, topN, metricId, sector, direction, period, anc
     );
   }
 
-  const allDates = state.meta.dates;
+  const allDates = state.activeDates;
   const benchIdx = state.meta.benchmarkIndex;
   const benchmark = aggregateStock(benchIdx, resolved);
   const spyEventRetByDate = {};
@@ -355,7 +361,7 @@ function computeAnalysis({ dates, topN, metricId, sector, direction, period, anc
   const baselineWinRates = [];
   let expectedRandomSum = 0;
   let evaluatedCount = 0;
-  const numDates = state.meta.numDates;
+  const numDates = state.activeDates.length;
   const benchBaseOffset = benchIdx * numDates;
 
   for (let ti = 0; ti < state.meta.numTickers; ti++) {
@@ -647,11 +653,17 @@ function renderChips() {
 
 function getPresetDates(name) {
   if (!state.meta) return [];
-  const d = state.meta.dates;
+  const d = state.allDates;
   if (name === "recent5") return d.slice(-5);
   if (name === "fed2024") return ["2024-09-18", "2024-09-19", "2024-11-07", "2024-12-18"];
   if (name === "tariffs2025") return ["2025-04-03", "2025-04-04", "2025-04-09", "2025-04-10", "2025-05-12"];
-  if (name === "eclipses") return ["2017-08-21", "2019-07-02", "2020-12-14", "2021-12-04", "2024-04-08", "2026-08-12"];
+  if (name === "eclipses") {
+    return [
+      "2008-08-01", "2009-07-22", "2010-07-11", "2012-11-13",
+      "2015-03-20", "2016-03-09", "2017-08-21", "2019-07-02",
+      "2020-12-14", "2021-12-04", "2024-04-08", "2026-08-12",
+    ];
+  }
   return [];
 }
 
@@ -676,8 +688,38 @@ function showError(msg) {
   }
 }
 
-function runAnalysis() {
-  if (!state.prices || !state.meta) {
+function computeNeededYears(dates, period, anchor, metricId) {
+  if (!state.meta || !dates.length) return [];
+  let minStr = dates[0];
+  let maxStr = dates[0];
+  for (const ds of dates) {
+    const [ws, we] = computeCalendarWindow(ds, period, anchor);
+    // Include small buffer so prior trading day close is always available across Jan 1 boundary
+    const lo = addDaysISO(ws, -10);
+    const hi = addDaysISO(we, 4);
+    if (lo < minStr) minStr = lo;
+    if (hi > maxStr) maxStr = hi;
+  }
+
+  if (metricId === "event_consistency") {
+    const span = diffDaysISO(minStr, maxStr);
+    if (span < 365) {
+      const deficit = 365 - span;
+      minStr = addDaysISO(minStr, -deficit);
+    }
+  }
+
+  const startYr = Number(minStr.slice(0, 4));
+  const endYr = Number(maxStr.slice(0, 4));
+  const needed = [];
+  for (const y of state.meta.years) {
+    if (y.year >= startYr && y.year <= endYr) needed.push(y.year);
+  }
+  return needed;
+}
+
+async function runAnalysis() {
+  if (!state.meta) {
     showError("Snapshot is still loading. Please wait a moment.");
     return;
   }
@@ -691,15 +733,40 @@ function runAnalysis() {
     return;
   }
 
+  const period = $("periodSelect").value || "day";
+  const anchor = $("anchorSelect").value || "end";
+  const metricId = $("metricSelect").value || "total_return";
+  const neededYears = computeNeededYears(state.dates, period, anchor, metricId);
+  const missingYears = neededYears.filter((yr) => !state.loadedYears.has(yr));
+
+  if (missingYears.length > 0) {
+    $("runAnalyzeBtn").disabled = true;
+    $("loadingBanner").classList.remove("hidden");
+    $("loadingMessage").textContent = `Lazy-loading historical data for ${missingYears.join(", ")}…`;
+    $("loadingFill").style.width = "30%";
+    try {
+      await ensureYearsLoaded(missingYears);
+    } catch (err) {
+      $("loadingBanner").classList.add("hidden");
+      $("runAnalyzeBtn").disabled = false;
+      showError(`Failed to load historical year data: ${err.message}`);
+      return;
+    }
+    $("loadingBanner").classList.add("hidden");
+    $("runAnalyzeBtn").disabled = false;
+  }
+
+  rebuildActiveMatrix();
+
   try {
     const result = computeAnalysis({
       dates: state.dates,
       topN: Number($("topNInput").value) || 15,
-      metricId: $("metricSelect").value || "total_return",
+      metricId,
       sector: $("sectorSelect").value || "All",
       direction: $("directionSelect").value || "best",
-      period: $("periodSelect").value || "day",
-      anchor: $("anchorSelect").value || "end",
+      period,
+      anchor,
       minWinRate: parseFloat($("minWinRateSelect").value || "1.0"),
       upMode: $("upModeSelect").value || "absolute",
     });
@@ -1075,84 +1142,142 @@ function exportCsv() {
   URL.revokeObjectURL(url);
 }
 
-const PRICES_CACHE_NAME = "sp500-date-analyzer-prices-v1";
+const YEARS_CACHE_NAME = "sp500-date-analyzer-years-v1";
 
-async function fetchPricesBuffer(meta) {
-  const expectedBytes = meta.numTickers * meta.numDates * 4;
-  const versionKey = `./data/prices.f32?v=${encodeURIComponent(meta.updatedAt || `${meta.startDate}_${meta.endDate}`)}`;
+async function fetchYearChunk(yearInfo, meta) {
+  const currentYear = Number((meta.endDate || "").slice(0, 4));
+  // Past completed years are immutable across weekly deploys!
+  const isImmutable = yearInfo.year < currentYear;
+  const cacheVersion = isImmutable ? "immutable" : (meta.updatedAt || meta.endDate);
+  const versionKey = `./data/${yearInfo.file}?v=${encodeURIComponent(cacheVersion)}`;
+  const expectedBytes = meta.numTickers * yearInfo.numDates * 4;
 
-  // Try browser CacheStorage keyed by snapshot updatedAt so returning visits skip downloading ~3.8 MB
   if ("caches" in window) {
     try {
-      const priceCache = await caches.open(PRICES_CACHE_NAME);
-      const cached = await priceCache.match(versionKey);
+      const yCache = await caches.open(YEARS_CACHE_NAME);
+      const cached = await yCache.match(versionKey);
       if (cached) {
         const cachedBuf = await cached.arrayBuffer();
         if (cachedBuf.byteLength === expectedBytes) {
-          return { buf: cachedBuf, fromBrowserCache: true };
+          return { arr: new Float32Array(cachedBuf), fromCache: true };
         }
-        await priceCache.delete(versionKey);
+        await yCache.delete(versionKey);
       }
 
-      $("loadingMessage").textContent = `Downloading price matrix (${meta.numTickers} tickers × ${meta.numDates} days)…`;
-      $("loadingFill").style.width = "55%";
-      const netRes = await fetch(`./data/prices.f32?v=${encodeURIComponent(meta.updatedAt || "")}`);
-      if (!netRes.ok) throw new Error(`Failed to load prices.f32 (${netRes.status})`);
-
+      const netRes = await fetch(versionKey);
+      if (!netRes.ok) throw new Error(`Failed to load ${yearInfo.file} (${netRes.status})`);
       const cloneForCache = netRes.clone();
       const buf = await netRes.arrayBuffer();
       if (buf.byteLength !== expectedBytes) {
-        throw new Error(`Unexpected prices.f32 size (${buf.byteLength} bytes, expected ${expectedBytes}).`);
+        throw new Error(`Unexpected ${yearInfo.file} size (${buf.byteLength} vs ${expectedBytes}).`);
       }
 
-      // Evict older snapshot versions before storing the new one
-      const keys = await priceCache.keys();
-      await Promise.all(keys.map((req) => priceCache.delete(req)));
-      await priceCache.put(versionKey, cloneForCache);
-      return { buf, fromBrowserCache: false };
+      // If this is the active/current year, evict previous versions of it
+      if (!isImmutable) {
+        const keys = await yCache.keys();
+        const prefix = `/data/${yearInfo.file}?`;
+        await Promise.all(
+          keys
+            .filter((req) => req.url.includes(prefix) || req.url.endsWith(yearInfo.file))
+            .map((req) => yCache.delete(req))
+        );
+      }
+      await yCache.put(versionKey, cloneForCache);
+      return { arr: new Float32Array(buf), fromCache: false };
     } catch (cacheErr) {
-      // Fall through to plain network fetch if CacheStorage is blocked/full
-      console.warn("CacheStorage unavailable, falling back to network fetch:", cacheErr);
+      console.warn(`CacheStorage fallback for ${yearInfo.file}:`, cacheErr);
     }
   }
 
-  $("loadingMessage").textContent = `Downloading price matrix (${meta.numTickers} tickers × ${meta.numDates} days)…`;
-  $("loadingFill").style.width = "55%";
-  const pricesRes = await fetch("./data/prices.f32");
-  if (!pricesRes.ok) throw new Error(`Failed to load prices.f32 (${pricesRes.status})`);
-  const buf = await pricesRes.arrayBuffer();
+  const res = await fetch(`./data/${yearInfo.file}`);
+  if (!res.ok) throw new Error(`Failed to load ${yearInfo.file} (${res.status})`);
+  const buf = await res.arrayBuffer();
   if (buf.byteLength !== expectedBytes) {
-    throw new Error(`Unexpected prices.f32 size (${buf.byteLength} bytes, expected ${expectedBytes}).`);
+    throw new Error(`Unexpected ${yearInfo.file} size (${buf.byteLength} vs ${expectedBytes}).`);
   }
-  return { buf, fromBrowserCache: false };
+  return { arr: new Float32Array(buf), fromCache: false };
+}
+
+async function ensureYearsLoaded(years) {
+  const missing = years.filter((yr) => state.yearMap.has(yr) && !state.loadedYears.has(yr));
+  if (!missing.length) return { loaded: 0, cacheHits: 0 };
+
+  let cacheHits = 0;
+  let done = 0;
+  await Promise.all(
+    missing.map(async (yr) => {
+      const info = state.yearMap.get(yr);
+      const { arr, fromCache } = await fetchYearChunk(info, state.meta);
+      state.loadedYears.set(yr, arr);
+      if (fromCache) cacheHits += 1;
+      done += 1;
+      const pct = 25 + Math.round((done / missing.length) * 70);
+      $("loadingFill").style.width = `${pct}%`;
+      $("loadingPct").textContent = `${done}/${missing.length} yrs`;
+    })
+  );
+  return { loaded: missing.length, cacheHits };
+}
+
+function rebuildActiveMatrix() {
+  const years = [...state.loadedYears.keys()].sort((a, b) => a - b);
+  const numTickers = state.meta.numTickers;
+  const activeDates = [];
+  for (const yr of years) {
+    const info = state.yearMap.get(yr);
+    for (const d of info.dates) activeDates.push(d);
+  }
+  const totalCols = activeDates.length;
+  const merged = new Float32Array(numTickers * totalCols);
+
+  let colOffset = 0;
+  for (const yr of years) {
+    const info = state.yearMap.get(yr);
+    const yrArr = state.loadedYears.get(yr);
+    const cols = info.numDates;
+    for (let ti = 0; ti < numTickers; ti++) {
+      const srcStart = ti * cols;
+      merged.set(yrArr.subarray(srcStart, srcStart + cols), ti * totalCols + colOffset);
+    }
+    colOffset += cols;
+  }
+
+  state.activeYears = years;
+  state.activeDates = activeDates;
+  state.prices = merged;
+
+  const loadedBytes = years.reduce((s, yr) => s + (state.yearMap.get(yr)?.bytes || 0), 0);
+  $("aboutSize").textContent = `${fmtBytes(loadedBytes)} (${years.length}/${state.meta.years.length} yrs)`;
 }
 
 async function loadSnapshot() {
   try {
     $("loadingMessage").textContent = "Checking snapshot metadata…";
-    $("loadingFill").style.width = "20%";
+    $("loadingFill").style.width = "15%";
     const metaRes = await fetch("./data/meta.json", { cache: "no-store" });
     if (!metaRes.ok) throw new Error(`Failed to load meta.json (${metaRes.status})`);
     const meta = await metaRes.json();
 
-    const { buf, fromBrowserCache } = await fetchPricesBuffer(meta);
-
     state.meta = meta;
-    state.prices = new Float32Array(buf);
+    state.yearMap = new Map(meta.years.map((y) => [y.year, y]));
+    state.allDates = meta.years.flatMap((y) => y.dates);
+
+    const startupYears = meta.defaultYears || meta.years.slice(-5).map((y) => y.year);
+    $("loadingMessage").textContent = `Loading recent years (${startupYears[0]}–${startupYears[startupYears.length - 1]})…`;
+    const { loaded, cacheHits } = await ensureYearsLoaded(startupYears);
+    rebuildActiveMatrix();
 
     // Populate header & About tab
     const updatedShort = (meta.updatedAt || "").slice(0, 10);
     $("headerDot").className = "dot";
     $("headerSnapshotText").textContent = `${meta.startDate} → ${meta.endDate} • Updated ${updatedShort}`;
-    $("headerSnapshotPill").title = fromBrowserCache
-      ? `Loaded instantaneously from browser cache (snapshot ${updatedShort})`
-      : `Downloaded fresh snapshot (${updatedShort}) and saved to browser cache`;
+    $("headerSnapshotPill").title =
+      `${cacheHits}/${loaded} startup year chunks loaded from browser cache. Older years (2008–${startupYears[0] - 1}) lazy-load on demand.`;
 
     $("aboutTickers").textContent = meta.numTickers.toLocaleString();
     $("aboutDates").textContent = meta.numDates.toLocaleString();
     $("aboutRange").textContent = `${meta.startDate} to ${meta.endDate}`;
     $("aboutUpdated").textContent = updatedShort || "—";
-    $("aboutSize").textContent = fmtBytes(buf.byteLength);
 
     // Populate date input bounds & sectors
     $("dateInput").min = meta.startDate;

@@ -41,10 +41,10 @@ jobs:
           restore-keys: |
             stock-cache-${{ runner.os }}-
 
-      - name: Export 10-year S&P 500 static snapshot (incremental when cached)
+      - name: Export yearly S&P 500 static chunks (2008–present, incremental when cached)
         # If Yahoo Finance rate-limits or fails validation, this job exits non-zero
         # and GitHub Pages keeps serving the last good deployed artifact.
-        run: python scripts/export_static.py --years 10 --fetch --incremental --out site/data
+        run: python scripts/export_static.py --from-year 2008 --default-years 5 --fetch --incremental --out site/data
 
       - name: Save updated SQLite price database to cache
         if: success()

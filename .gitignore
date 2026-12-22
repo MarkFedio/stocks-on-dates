@@ -11,6 +11,7 @@ data/*.db-shm
 
 # Generated static snapshot binaries (published via GitHub Pages artifact, not committed to git history)
 site/data/prices.f32
+site/data/prices-*.f32
 site/data/meta.json
 
 # OS / Editor

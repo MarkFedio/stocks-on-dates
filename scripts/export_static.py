@@ -1,48 +1,36 @@
 #!/usr/bin/env python3
-"""Export a compact 10-year static snapshot (prices.f32 + meta.json) for GitHub Pages.
+"""Export yearly Float32Array price chunks (prices-YYYY.f32 + meta.json) for GitHub Pages.
 
-Binary format (`prices.f32`):
+Binary format (each `prices-YYYY.f32`):
   - Flat contiguous little-endian IEEE 754 float32 array.
-  - Row-major by ticker: index = tickerIndex * numDates + dateIndex.
+  - Row-major by ticker: index = tickerIndex * year.numDates + dateIndexInYear.
   - Value is split- and dividend-adjusted close price (NaN if missing / pre-IPO).
 
 Usage:
-  # Export from existing local SQLite cache (fast, no network needed):
-  python scripts/export_static.py --years 10 --out site/data
+  # Export 2008..today from existing local SQLite cache (fast, offline):
+  python scripts/export_static.py --from-year 2008 --out site/data
 
-  # Refresh from Yahoo Finance into SQLite first, then export (e.g. for CI or manual refresh):
-  python scripts/export_static.py --years 10 --fetch --out site/data
+  # Incremental refresh from Yahoo Finance into SQLite first, then export (CI):
+  python scripts/export_static.py --from-year 2008 --fetch --incremental --out site/data
 """
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
 
-# Ensure repo root is on sys.path when executed as `python scripts/export_static.py`
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from app import cache
 from app.config import BENCHMARK_SYMBOL
-from app.data_fetcher import ensure_baseline_range_cached, refresh_sp500_constituents
-
-
-def _validate_snapshot(num_tickers: int, num_dates: int, arr: np.ndarray) -> None:
-    if num_tickers < 400:
-        raise RuntimeError(f"Refusing to export snapshot: only {num_tickers} tickers (expected >= 400).")
-    if num_dates < 500:
-        raise RuntimeError(f"Refusing to export snapshot: only {num_dates} trading dates (expected >= 500).")
-    finite_ratio = float(np.isfinite(arr).mean())
-    if finite_ratio < 0.70:
-        raise RuntimeError(
-            f"Refusing to export snapshot: only {finite_ratio * 100:.1f}% finite values (expected >= 70%)."
-        )
+from app.data_fetcher import _fetch_range_resumable, ensure_baseline_range_cached, refresh_sp500_constituents
 
 
 def _get_cached_max_date(start_str: str) -> str | None:
@@ -57,9 +45,24 @@ def _get_cached_max_date(start_str: str) -> str | None:
     return row["max_d"] if row and row["max_d"] else None
 
 
+def _validate_year_chunk(year: int, num_tickers: int, num_dates: int, arr: np.ndarray, is_edge: bool) -> None:
+    if num_tickers < 400:
+        raise RuntimeError(f"Refusing to export {year}: only {num_tickers} tickers (expected >= 400).")
+    min_dates = 1 if is_edge else 200
+    if num_dates < min_dates:
+        raise RuntimeError(f"Refusing to export {year}: only {num_dates} dates (expected >= {min_dates}).")
+    finite_ratio = float(np.isfinite(arr).mean())
+    min_finite = 0.50 if year < 2015 else 0.70
+    if finite_ratio < min_finite:
+        raise RuntimeError(
+            f"Refusing to export {year}: only {finite_ratio * 100:.1f}% finite values (expected >= {min_finite * 100:.0f}%)."
+        )
+
+
 def export_snapshot(
     out_dir: Path,
-    years: int = 10,
+    from_year: int = 2008,
+    default_years_count: int = 5,
     fetch: bool = False,
     incremental: bool = False,
     delta_days: int = 14,
@@ -67,8 +70,7 @@ def export_snapshot(
     cache.init_db()
 
     end_d = date.today()
-    start_d = end_d - timedelta(days=int(round(years * 365.25)))
-    start_str = start_d.strftime("%Y-%m-%d")
+    start_str = f"{from_year}-01-01"
     end_str = end_d.strftime("%Y-%m-%d")
 
     if fetch:
@@ -81,7 +83,7 @@ def export_snapshot(
 
         cached_max = _get_cached_max_date(start_str) if incremental else None
         if cached_max:
-            delta_start_d = max(start_d, date.fromisoformat(cached_max) - timedelta(days=delta_days))
+            delta_start_d = max(date(from_year, 1, 1), date.fromisoformat(cached_max) - timedelta(days=delta_days))
             delta_start_str = delta_start_d.strftime("%Y-%m-%d")
             print(
                 f"[export] Incremental refresh: cached through {cached_max}. "
@@ -89,11 +91,9 @@ def export_snapshot(
             )
             ensure_baseline_range_cached(delta_start_str, end_str, progress_cb=_log_progress)
 
-            # Backfill full 10-year history only for any newly added S&P 500 tickers
             new_missing = cache.get_missing_symbols_for_range(all_symbols, start_str, cached_max)
             if new_missing:
                 print(f"[export] Backfilling {len(new_missing)} newly added symbols for {start_str}..{end_str}...")
-                from app.data_fetcher import _fetch_range_resumable
                 _fetch_range_resumable(
                     all_symbols=new_missing,
                     start_str=start_str,
@@ -102,18 +102,16 @@ def export_snapshot(
                     label=f"new tickers {start_str} to {end_str}",
                 )
 
-            # Update baseline_ranges watermark so the next run picks up from today
             if not cache.get_missing_symbols_for_range(all_symbols, start_str, end_str):
                 cache.save_baseline_range(start_str, end_str, len(all_symbols), is_complete=True)
         else:
-            print(f"[export] Full refresh: ensuring {start_str}..{end_str} is cached ({len(constituents)} constituents + {BENCHMARK_SYMBOL})...")
+            print(f"[export] Full refresh: ensuring {start_str}..{end_str} is cached ({len(all_symbols)} symbols)...")
             ensure_baseline_range_cached(start_str, end_str, progress_cb=_log_progress)
     else:
         constituents = cache.get_constituents()
         if not constituents:
             raise RuntimeError("No constituents in SQLite cache. Re-run with --fetch.")
 
-    # Build ordered ticker list (sorted alphabetically, ensuring SPY is included)
     ticker_map: dict[str, dict[str, str]] = {}
     for c in constituents:
         ticker_map[c["symbol"]] = {
@@ -133,72 +131,101 @@ def export_snapshot(
     ordered_symbols = sorted(ticker_map.keys())
     sym_to_idx = {s: i for i, s in enumerate(ordered_symbols)}
     benchmark_idx = sym_to_idx[BENCHMARK_SYMBOL]
+    num_tickers = len(ordered_symbols)
 
-    # Use SPY's trading dates as the canonical trading calendar
     spy_dates = cache.get_available_dates_for_symbol(BENCHMARK_SYMBOL, start_str, end_str)
     if not spy_dates:
-        raise RuntimeError(
-            f"No {BENCHMARK_SYMBOL} trading dates found between {start_str} and {end_str}. Re-run with --fetch."
-        )
-    date_to_idx = {d: i for i, d in enumerate(spy_dates)}
+        raise RuntimeError(f"No {BENCHMARK_SYMBOL} trading dates found between {start_str} and {end_str}.")
 
-    num_tickers = len(ordered_symbols)
-    num_dates = len(spy_dates)
-    arr = np.full((num_tickers, num_dates), np.nan, dtype="<f4")
+    dates_by_year: dict[int, list[str]] = defaultdict(list)
+    for ds in spy_dates:
+        dates_by_year[int(ds[:4])].append(ds)
 
-    print(f"[export] Reading daily_prices for {spy_dates[0]} to {spy_dates[-1]} ({num_tickers} tickers × {num_dates} dates)...")
-    conn = cache.get_connection()
-    cur = conn.execute(
-        """
-        SELECT symbol, date, close
-        FROM daily_prices
-        WHERE date >= ? AND date <= ? AND close IS NOT NULL
-        """,
-        (spy_dates[0], spy_dates[-1]),
-    )
-    filled = 0
-    for row in cur:
-        ti = sym_to_idx.get(row["symbol"])
-        di = date_to_idx.get(row["date"])
-        if ti is not None and di is not None:
-            arr[ti, di] = row["close"]
-            filled += 1
-
-    _validate_snapshot(num_tickers, num_dates, arr)
+    sorted_years = sorted(dates_by_year.keys())
+    first_year, last_year = sorted_years[0], sorted_years[-1]
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    prices_path = out_dir / "prices.f32"
-    meta_path = out_dir / "meta.json"
+    # Clean up old monolithic prices.f32 if present
+    old_mono = out_dir / "prices.f32"
+    if old_mono.exists():
+        old_mono.unlink()
 
-    arr.tofile(prices_path)
+    conn = cache.get_connection()
+    year_entries: list[dict] = []
+    total_bytes = 0
+
+    for yr in sorted_years:
+        yr_dates = dates_by_year[yr]
+        yr_date_to_idx = {d: i for i, d in enumerate(yr_dates)}
+        yr_num_dates = len(yr_dates)
+        arr = np.full((num_tickers, yr_num_dates), np.nan, dtype="<f4")
+
+        cur = conn.execute(
+            """
+            SELECT symbol, date, close
+            FROM daily_prices
+            WHERE date >= ? AND date <= ? AND close IS NOT NULL
+            """,
+            (yr_dates[0], yr_dates[-1]),
+        )
+        for row in cur:
+            ti = sym_to_idx.get(row["symbol"])
+            di = yr_date_to_idx.get(row["date"])
+            if ti is not None and di is not None:
+                arr[ti, di] = row["close"]
+
+        _validate_year_chunk(yr, num_tickers, yr_num_dates, arr, is_edge=(yr == first_year or yr == last_year))
+
+        filename = f"prices-{yr}.f32"
+        out_path = out_dir / filename
+        arr.tofile(out_path)
+        size_bytes = out_path.stat().st_size
+        total_bytes += size_bytes
+
+        year_entries.append(
+            {
+                "year": yr,
+                "file": filename,
+                "startDate": yr_dates[0],
+                "endDate": yr_dates[-1],
+                "numDates": yr_num_dates,
+                "bytes": size_bytes,
+                "dates": yr_dates,
+            }
+        )
+
+    default_years = sorted_years[-default_years_count:] if len(sorted_years) >= default_years_count else sorted_years
 
     meta = {
-        "version": 1,
-        "layout": "ticker-major-f32-le",
+        "version": 2,
+        "layout": "yearly-ticker-major-f32-le",
         "updatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "startDate": spy_dates[0],
         "endDate": spy_dates[-1],
         "numTickers": num_tickers,
-        "numDates": num_dates,
+        "numDates": len(spy_dates),
         "benchmarkSymbol": BENCHMARK_SYMBOL,
         "benchmarkIndex": benchmark_idx,
-        "dates": spy_dates,
+        "defaultYears": default_years,
+        "years": year_entries,
         "tickers": [ticker_map[s] for s in ordered_symbols],
     }
+
+    meta_path = out_dir / "meta.json"
     meta_path.write_text(json.dumps(meta, separators=(",", ":")), encoding="utf-8")
 
-    raw_mb = prices_path.stat().st_size / (1024 * 1024)
-    meta_kb = meta_path.stat().st_size / 1024
     print(
-        f"[export] Done! Wrote {prices_path} ({raw_mb:.2f} MB, {filled:,}/{num_tickers * num_dates:,} cells filled) "
-        f"and {meta_path} ({meta_kb:.1f} KB)."
+        f"[export] Done! Exported {len(year_entries)} yearly chunks ({first_year}–{last_year}, "
+        f"{total_bytes / (1024 * 1024):.2f} MB total raw) and {meta_path} ({meta_path.stat().st_size / 1024:.1f} KB). "
+        f"Default startup years: {default_years}"
     )
     return meta
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Export static Float32Array stock snapshot for GitHub Pages.")
-    parser.add_argument("--years", type=int, default=10, help="Number of trailing years to include (default: 10).")
+    parser = argparse.ArgumentParser(description="Export yearly Float32Array stock chunks for GitHub Pages.")
+    parser.add_argument("--from-year", type=int, default=2008, help="First calendar year to include (default: 2008).")
+    parser.add_argument("--default-years", type=int, default=5, help="Number of recent years loaded on startup (default: 5).")
     parser.add_argument("--out", type=Path, default=REPO_ROOT / "site" / "data", help="Output directory (default: site/data).")
     parser.add_argument("--fetch", action="store_true", help="Refresh constituents & prices via yfinance before exporting.")
     parser.add_argument(
@@ -215,7 +242,8 @@ def main() -> None:
     args = parser.parse_args()
     export_snapshot(
         args.out,
-        years=args.years,
+        from_year=args.from_year,
+        default_years_count=args.default_years,
         fetch=args.fetch,
         incremental=args.incremental,
         delta_days=args.delta_days,
